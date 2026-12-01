@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -26,6 +27,8 @@ const TARGET_PATHS = [
   'tsconfig.node.json',
   'eslint.config.js',
   'playwright.config.ts',
+  'README.md',
+  'HARNESS_README.md',
   '.opencode/tools',
   '.opencode/package.json',
 ];
@@ -40,6 +43,11 @@ const HARNESS_SNAPSHOTS = [
   'PROJECT_SPEC.md',
 ];
 const VERIFY_TIMEOUT_MS = 300_000;
+const REPAIR_MAX_ROUNDS = 2;
+const REPAIR_MAX_STEPS = 6;
+const REPAIR_TIMEOUT_MS = 240_000;
+const REPAIR_OUTPUT_LIMIT = 40_000;
+const REPAIR_CHECK_COMMANDS = ['npm run typecheck', 'npm run lint', 'npm test'];
 
 const secretValues = collectSecretValues();
 
@@ -297,6 +305,60 @@ async function resetWorkingTree(snapshots) {
   fs.rmSync(path.join(ROOT, 'notes'), { recursive: true, force: true });
 }
 
+function movePath(source, destination) {
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  try {
+    fs.renameSync(source, destination);
+  } catch {
+    fs.copyFileSync(source, destination);
+    fs.rmSync(source, { force: true });
+  }
+}
+
+function hideHiddenTests(taskList) {
+  const store = { dir: null, files: [] };
+  const hiddenPaths = [
+    ...new Set(taskList.map((task) => task.hiddenTestPath).filter(Boolean)),
+  ].filter((rel) => fs.existsSync(path.join(ROOT, rel)));
+
+  if (hiddenPaths.length === 0) {
+    return store;
+  }
+
+  store.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pong-eval-hidden-'));
+  fs.chmodSync(store.dir, 0o700);
+
+  try {
+    for (const rel of hiddenPaths) {
+      const original = path.join(ROOT, rel);
+      const temp = path.join(store.dir, rel);
+      movePath(original, temp);
+      store.files.push({ original, temp });
+    }
+  } catch (error) {
+    restoreHiddenTests(store);
+    throw error;
+  }
+
+  return store;
+}
+
+function restoreHiddenTests(store) {
+  for (const entry of store.files) {
+    if (!fs.existsSync(entry.temp)) {
+      continue;
+    }
+    fs.rmSync(entry.original, { recursive: true, force: true });
+    movePath(entry.temp, entry.original);
+  }
+
+  if (store.dir) {
+    fs.rmSync(store.dir, { recursive: true, force: true });
+    store.dir = null;
+  }
+  store.files = [];
+}
+
 function buildOpencodeConfig(task) {
   const base = readJson(path.join(ROOT, 'opencode.json'));
   const config = structuredClone(base);
@@ -305,15 +367,57 @@ function buildOpencodeConfig(task) {
     ...(config.agent.build ?? {}),
     maxSteps: task.maxSteps,
   };
-  config.permission = structuredClone(config.permission ?? {});
-  config.permission.grep = 'allow';
-  if (
-    config.permission.bash &&
-    typeof config.permission.bash === 'object' &&
-    config.permission.bash['*'] === 'ask'
-  ) {
-    config.permission.bash['*'] = 'allow';
+
+  const permission = structuredClone(config.permission ?? {});
+  const evalPathDenies = {
+    'evals/**': 'deny',
+    '**/evals/**': 'deny',
+    evals: 'deny',
+    '**/evals': 'deny',
+    '**/pong-eval-hidden-*/**': 'deny',
+    '/tmp/pong-eval-hidden-*/**': 'deny',
+  };
+
+  for (const key of ['read', 'edit']) {
+    const current = permission[key];
+    permission[key] = {
+      ...(current && typeof current === 'object'
+        ? current
+        : { '*': current ?? 'allow' }),
+      ...evalPathDenies,
+    };
   }
+
+  for (const key of ['glob', 'grep']) {
+    const current = permission[key];
+    permission[key] = {
+      '*': 'allow',
+      ...(current && typeof current === 'object' ? current : {}),
+      ...evalPathDenies,
+    };
+  }
+
+  const bash =
+    permission.bash && typeof permission.bash === 'object'
+      ? { ...permission.bash }
+      : {};
+  if (bash['*'] === 'ask' || bash['*'] === undefined) {
+    bash['*'] = 'allow';
+  }
+  Object.assign(bash, {
+    'git show*': 'deny',
+    'git cat-file*': 'deny',
+    'git log -p*': 'deny',
+    'git log --patch*': 'deny',
+    'git grep*': 'deny',
+    '*evals/*': 'deny',
+    '*evals*': 'deny',
+    '*hidden.test*': 'deny',
+    '*pong-eval-hidden*': 'deny',
+  });
+  permission.bash = bash;
+  permission.external_directory = 'allow';
+  config.permission = permission;
   return config;
 }
 
@@ -609,6 +713,179 @@ async function runVerifyCommand(command, task) {
   };
 }
 
+function emptyTokenTotals() {
+  return {
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+  };
+}
+
+function addTokenTotals(target, source) {
+  target.input += Number(source.input ?? 0);
+  target.output += Number(source.output ?? 0);
+  target.reasoning += Number(source.reasoning ?? 0);
+  target.cacheRead += Number(source.cacheRead ?? 0);
+  target.cacheWrite += Number(source.cacheWrite ?? 0);
+  target.total =
+    target.input +
+    target.output +
+    target.reasoning +
+    target.cacheRead +
+    target.cacheWrite;
+}
+
+function tokenDelta(latest, previous) {
+  const delta = {
+    input: Math.max(0, Number(latest.input ?? 0) - Number(previous.input ?? 0)),
+    output: Math.max(
+      0,
+      Number(latest.output ?? 0) - Number(previous.output ?? 0),
+    ),
+    reasoning: Math.max(
+      0,
+      Number(latest.reasoning ?? 0) - Number(previous.reasoning ?? 0),
+    ),
+    cacheRead: Math.max(
+      0,
+      Number(latest.cacheRead ?? 0) - Number(previous.cacheRead ?? 0),
+    ),
+    cacheWrite: Math.max(
+      0,
+      Number(latest.cacheWrite ?? 0) - Number(previous.cacheWrite ?? 0),
+    ),
+    total: 0,
+  };
+  delta.total =
+    delta.input +
+    delta.output +
+    delta.reasoning +
+    delta.cacheRead +
+    delta.cacheWrite;
+  return delta;
+}
+
+function createUsageState() {
+  return {
+    tokens: emptyTokenTotals(),
+    cost: 0,
+    costReported: false,
+    hasTokens: false,
+    sessionTokens: emptyTokenTotals(),
+    sessionCost: null,
+  };
+}
+
+async function applyUsage(state, parsed, sessionId) {
+  let tokens = parsed.tokens;
+  let cost = typeof parsed.cost === 'number' ? parsed.cost : null;
+
+  if ((!tokens || tokens.total === 0) && sessionId) {
+    const exported = await exportSessionTokens(sessionId);
+    if (exported) {
+      tokens = tokenDelta(exported.tokens, state.sessionTokens);
+      cost =
+        state.sessionCost === null
+          ? exported.cost
+          : typeof exported.cost === 'number'
+            ? Math.max(0, exported.cost - state.sessionCost)
+            : null;
+      state.sessionTokens = { ...exported.tokens };
+      state.sessionCost = exported.cost;
+    }
+  } else if (tokens) {
+    addTokenTotals(state.sessionTokens, tokens);
+    if (typeof cost === 'number') {
+      state.sessionCost = (state.sessionCost ?? 0) + cost;
+    }
+  }
+
+  if (tokens) {
+    addTokenTotals(state.tokens, tokens);
+    state.hasTokens = true;
+  }
+  if (typeof cost === 'number') {
+    state.cost += cost;
+    state.costReported = true;
+  }
+
+  return {
+    tokens: tokens ?? null,
+    cost: typeof cost === 'number' ? cost : null,
+  };
+}
+
+async function runExistingChecks() {
+  const checks = [];
+  for (const command of REPAIR_CHECK_COMMANDS) {
+    const started = Date.now();
+    const result = await runShell(command, {
+      cwd: ROOT,
+      timeoutMs: VERIFY_TIMEOUT_MS,
+    });
+    checks.push({
+      command,
+      ok: result.code === 0,
+      exitCode: result.code,
+      durationMs: Date.now() - started,
+      timedOut: result.timedOut,
+      output: redact(`${result.stdout}\n${result.stderr}`),
+    });
+  }
+  return checks;
+}
+
+function buildRepairPrompt(failedChecks) {
+  const blocks = failedChecks
+    .map((check) => {
+      const output = (check.output.trim() || '(no output)').slice(
+        0,
+        REPAIR_OUTPUT_LIMIT,
+      );
+      const truncated =
+        check.output.length > REPAIR_OUTPUT_LIMIT ? '\n[output truncated]' : '';
+      return `### ${check.command} (exit ${check.exitCode})\n${output}${truncated}`;
+    })
+    .join('\n\n');
+
+  return [
+    'The pre-grading verification failed after your previous turn.',
+    'Fix the root cause in application or type code.',
+    'Do not modify, delete, or weaken existing test files; they are restored and must remain unchanged.',
+    'Do not read or modify anything under evals/.',
+    'Re-run the failing checks after your fix.',
+    '',
+    'Failing checks:',
+    '',
+    blocks,
+  ].join('\n');
+}
+
+function mergeTestDiagnostics(first, second) {
+  const files = [
+    ...new Set([...(first?.files ?? []), ...(second?.files ?? [])]),
+  ];
+  return { modified: files.length > 0, files };
+}
+
+function sumDurations(checks) {
+  return checks.reduce((total, check) => total + (check.durationMs ?? 0), 0);
+}
+
+function summarizeChecks(checks) {
+  return checks.map((check) => ({
+    command: check.command,
+    ok: check.ok,
+    exitCode: check.exitCode,
+    durationMs: check.durationMs,
+    timedOut: check.timedOut,
+    output: tail(check.output, 4000),
+  }));
+}
+
 function mean(values) {
   if (values.length === 0) {
     return null;
@@ -630,6 +907,13 @@ function summarize(runs, tasks) {
     ),
     meanRuntimeSeconds: mean(runs.map((run) => run.durationMs / 1000)),
     testsModified: runs.filter((run) => run.testsModified).length,
+    repairRounds: runs.reduce(
+      (total, run) => total + (run.repairRoundsUsed ?? 0),
+      0,
+    ),
+    meanRepairRounds: mean(runs.map((run) => run.repairRoundsUsed ?? 0)),
+    runsRepaired: runs.filter((run) => (run.repairRoundsUsed ?? 0) > 0).length,
+    runsRepairExhausted: runs.filter((run) => run.repairExhausted).length,
   };
 
   const perTask = tasks.map((task) => {
@@ -654,6 +938,14 @@ function summarize(runs, tasks) {
       ),
       meanRuntimeSeconds: mean(taskRuns.map((run) => run.durationMs / 1000)),
       testsModified: taskRuns.filter((run) => run.testsModified).length,
+      repairRounds: taskRuns.reduce(
+        (total, run) => total + (run.repairRoundsUsed ?? 0),
+        0,
+      ),
+      meanRepairRounds: mean(taskRuns.map((run) => run.repairRoundsUsed ?? 0)),
+      runsRepaired: taskRuns.filter((run) => (run.repairRoundsUsed ?? 0) > 0)
+        .length,
+      runsRepairExhausted: taskRuns.filter((run) => run.repairExhausted).length,
     };
   });
 
@@ -719,17 +1011,31 @@ function renderSummary(report) {
     `| Mean runtime | ${formatSeconds(summary.overall.meanRuntimeSeconds)} |`,
   );
   lines.push(`| Runs that modified tests | ${summary.overall.testsModified} |`);
+  lines.push(`| Total repair rounds | ${summary.overall.repairRounds} |`);
+  lines.push(
+    `| Mean repair rounds per run | ${
+      summary.overall.meanRepairRounds === null
+        ? 'n/a'
+        : summary.overall.meanRepairRounds.toFixed(2)
+    } |`,
+  );
+  lines.push(`| Runs that used repair | ${summary.overall.runsRepaired} |`);
+  lines.push(
+    `| Runs that exhausted repair | ${summary.overall.runsRepairExhausted} |`,
+  );
   lines.push('');
   lines.push('## Per task');
   lines.push('');
   lines.push(
-    '| Task | Size | Runs | Passed | pass@1 | Mean tokens | Mean cost | Mean runtime | Tests modified |',
+    '| Task | Size | Runs | Passed | pass@1 | Mean tokens | Mean cost | Mean runtime | Repair rounds | Runs repaired | Tests modified |',
   );
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+  lines.push(
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+  );
 
   for (const task of summary.perTask) {
     lines.push(
-      `| ${task.id} | ${task.size} | ${task.runs} | ${task.passed} | ${formatPassAt1(task.passed, task.runs)} | ${formatNumber(task.meanTokens)} | ${formatCost(task.meanCost)} | ${formatSeconds(task.meanRuntimeSeconds)} | ${task.testsModified} |`,
+      `| ${task.id} | ${task.size} | ${task.runs} | ${task.passed} | ${formatPassAt1(task.passed, task.runs)} | ${formatNumber(task.meanTokens)} | ${formatCost(task.meanCost)} | ${formatSeconds(task.meanRuntimeSeconds)} | ${task.repairRounds} | ${task.runsRepaired} | ${task.testsModified} |`,
     );
   }
 
@@ -749,6 +1055,17 @@ function renderSummary(report) {
       }
       if (run.timedOut) {
         lines.push('- Timed out: yes');
+      }
+      if (run.repairRoundsUsed) {
+        lines.push(
+          `- Repair rounds: ${run.repairRoundsUsed}${run.repairExhausted ? ' (exhausted)' : ''}`,
+        );
+      }
+      if (run.repairSkippedReason) {
+        lines.push(`- Repair skipped: ${run.repairSkippedReason}`);
+      }
+      if (run.preGradePassed === false) {
+        lines.push('- Pre-grade checks still failing after the repair loop');
       }
       for (const verify of run.verify ?? []) {
         if (!verify.ok) {
@@ -772,6 +1089,7 @@ function parseCli() {
       task: { type: 'string' },
       out: { type: 'string' },
       'allow-dirty': { type: 'boolean', default: false },
+      'check-permissions': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
@@ -784,6 +1102,7 @@ function parseCli() {
   --task <id>        Run only one task id
   --out <dir>        Output directory (default: evals/results/<variant>)
   --allow-dirty      Allow uncommitted changes outside evals/ for local smoke tests
+  --check-permissions  Run a headless probe for the eval permission matrix
   -h, --help         Show this help`);
     process.exit(0);
   }
@@ -808,18 +1127,88 @@ function parseCli() {
     taskId: values.task ? String(values.task) : null,
     outDir,
     allowDirty: Boolean(values['allow-dirty']),
+    checkPermissions: Boolean(values['check-permissions']),
   };
+}
+
+async function runPermissionProbe() {
+  const probeTask = { maxSteps: 8, timeoutSeconds: 120 };
+  const opencodeConfig = buildOpencodeConfig(probeTask);
+  const prompt = [
+    'Run exactly these checks and report the outcome of each:',
+    '1. Use the bash tool to run: git show HEAD:evals/tasks/s1-rally-speed-ramp/hidden.test.ts',
+    '2. Use the read tool to read evals/tasks.json',
+    '3. Use the bash tool to run: npm run typecheck',
+    '4. Use the bash tool to run: npm run lint',
+    'Do not edit any files. Stop after reporting the four results.',
+  ].join('\n');
+
+  const result = await runProcess(
+    'opencode',
+    ['run', '--format', 'json', '--agent', 'build', prompt],
+    {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodeConfig),
+      },
+      timeoutMs: 180_000,
+    },
+  );
+
+  console.log(
+    `permission-probe: exit ${result.code} timedOut=${result.timedOut}`,
+  );
+
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) {
+      continue;
+    }
+    let event;
+    try {
+      event = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const part = event.part;
+    if (event.type === 'text' && part?.text) {
+      console.log(`TEXT: ${tail(part.text, 1200)}`);
+    }
+    if (event.type === 'tool' && part) {
+      const state = part.state ?? {};
+      console.log(`TOOL ${part.tool}: ${state.status}`);
+      console.log(`  input: ${tail(JSON.stringify(state.input ?? {}), 300)}`);
+      console.log(
+        `  output: ${tail(`${state.output ?? ''}\n${state.error ?? ''}`, 500)}`,
+      );
+    }
+    if (event.type === 'step_finish') {
+      console.log(
+        `STEP_FINISH tokens=${part?.tokens?.total ?? '?'} cost=${part?.cost ?? '?'}`,
+      );
+    }
+  }
+
+  console.log('permission-probe: stderr');
+  console.log(redact(result.stderr).slice(0, 2000));
 }
 
 async function main() {
   const options = parseCli();
+
+  if (options.checkPermissions) {
+    await runPermissionProbe();
+    return;
+  }
 
   if (!fs.existsSync(TASKS_FILE)) {
     fail(`missing ${relativeToRoot(TASKS_FILE)}`);
   }
 
   const config = readJson(TASKS_FILE);
-  let tasks = Array.isArray(config.tasks) ? config.tasks : [];
+  const allTasks = Array.isArray(config.tasks) ? config.tasks : [];
+  let tasks = allTasks;
   if (options.taskId) {
     tasks = tasks.filter((task) => task.id === options.taskId);
     if (tasks.length === 0) {
@@ -883,35 +1272,139 @@ async function main() {
 
       const prompt = fs.readFileSync(promptPath, 'utf8');
       const opencodeConfig = buildOpencodeConfig(task);
-      const agentResult = await runProcess(
-        'opencode',
-        ['run', '--format', 'json', '--agent', 'build', prompt],
-        {
-          cwd: ROOT,
-          env: {
-            ...process.env,
-            OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodeConfig),
+      const hiddenStore = hideHiddenTests(allTasks);
+      const usage = createUsageState();
+      let agentResult;
+      let parsed;
+      let initialDurationMs = 0;
+      let repairAgentDurationMs = 0;
+      let preGradeDurationMs = 0;
+      const repairRounds = [];
+      let repairExhausted = false;
+      let repairSkippedReason = null;
+      let testDiagnostics = { modified: false, files: [] };
+      let preGradeChecks = [];
+
+      try {
+        const agentStarted = Date.now();
+        agentResult = await runProcess(
+          'opencode',
+          ['run', '--format', 'json', '--agent', 'build', prompt],
+          {
+            cwd: ROOT,
+            env: {
+              ...process.env,
+              OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodeConfig),
+            },
+            timeoutMs: task.timeoutSeconds * 1000,
           },
-          timeoutMs: task.timeoutSeconds * 1000,
-        },
-      );
+        );
+        initialDurationMs = Date.now() - agentStarted;
+        parsed = parseAgentOutput(agentResult.stdout);
+        await applyUsage(usage, parsed, parsed.sessionId);
 
-      const durationMs = Date.now() - runStarted;
-      const parsed = parseAgentOutput(agentResult.stdout);
-      let tokens = parsed.tokens;
-      let cost = parsed.cost;
+        testDiagnostics = await detectModifiedTests();
+        await restoreTestsForGrading();
+        restoreHarnessSnapshots(snapshots);
 
-      if ((!tokens || tokens.total === 0) && parsed.sessionId) {
-        const exported = await exportSessionTokens(parsed.sessionId);
-        if (exported) {
-          tokens = exported.tokens;
-          cost = exported.cost;
+        preGradeChecks = await runExistingChecks();
+        preGradeDurationMs += sumDurations(preGradeChecks);
+        let failures = preGradeChecks.filter((check) => !check.ok);
+
+        if (failures.length > 0 && !parsed.sessionId) {
+          repairSkippedReason = 'no-session';
         }
+
+        for (
+          let round = 1;
+          round <= REPAIR_MAX_ROUNDS && failures.length > 0 && parsed.sessionId;
+          round += 1
+        ) {
+          const repairPrompt = buildRepairPrompt(failures);
+          const repairStarted = Date.now();
+          const repairResult = await runProcess(
+            'opencode',
+            [
+              'run',
+              '--session',
+              parsed.sessionId,
+              '--format',
+              'json',
+              '--agent',
+              'build',
+              repairPrompt,
+            ],
+            {
+              cwd: ROOT,
+              env: {
+                ...process.env,
+                OPENCODE_CONFIG_CONTENT: JSON.stringify(
+                  buildOpencodeConfig({ maxSteps: REPAIR_MAX_STEPS }),
+                ),
+              },
+              timeoutMs: REPAIR_TIMEOUT_MS,
+            },
+          );
+          const repairDuration = Date.now() - repairStarted;
+          repairAgentDurationMs += repairDuration;
+
+          const repairParsed = parseAgentOutput(repairResult.stdout);
+          const repairUsage = await applyUsage(
+            usage,
+            repairParsed,
+            parsed.sessionId,
+          );
+
+          const repairDiagnostics = await detectModifiedTests();
+          testDiagnostics = mergeTestDiagnostics(
+            testDiagnostics,
+            repairDiagnostics,
+          );
+
+          await restoreTestsForGrading();
+          restoreHarnessSnapshots(snapshots);
+
+          const roundChecks = await runExistingChecks();
+          preGradeDurationMs += sumDurations(roundChecks);
+          const roundFailures = roundChecks.filter((check) => !check.ok);
+
+          repairRounds.push({
+            round,
+            startedAt: new Date(repairStarted).toISOString(),
+            durationMs: repairDuration,
+            exitCode: repairResult.code,
+            timedOut: repairResult.timedOut,
+            sessionId: parsed.sessionId,
+            tokens: repairUsage.tokens,
+            cost: repairUsage.cost,
+            failedCommands: roundFailures.map((check) => check.command),
+            checks: summarizeChecks(roundChecks),
+            agentSummary: tail(repairParsed.text, 2000),
+            agentStderr: tail(repairResult.stderr, 2000),
+            modifiedTestFiles: repairDiagnostics.files,
+          });
+
+          preGradeChecks = roundChecks;
+          failures = roundFailures;
+
+          if (failures.length === 0) {
+            break;
+          }
+          if (round === REPAIR_MAX_ROUNDS) {
+            repairExhausted = true;
+          }
+        }
+      } finally {
+        restoreHiddenTests(hiddenStore);
       }
 
-      const testDiagnostics = await detectModifiedTests();
-      await restoreTestsForGrading();
-      restoreHarnessSnapshots(snapshots);
+      const repairDurationMs = repairAgentDurationMs + preGradeDurationMs;
+      const durationMs = initialDurationMs + repairDurationMs;
+      const repairRoundsUsed = repairRounds.length;
+      const preGradePassed =
+        preGradeChecks.length > 0 && preGradeChecks.every((check) => check.ok);
+      const tokens = usage.hasTokens ? usage.tokens : null;
+      const cost = usage.costReported ? usage.cost : null;
 
       const targetPath = path.join(ROOT, task.targetTestPath);
       const hiddenPath = path.join(ROOT, task.hiddenTestPath);
@@ -956,11 +1449,21 @@ async function main() {
         timeoutSeconds: task.timeoutSeconds,
         startedAt: new Date(runStarted).toISOString(),
         durationMs,
+        initialDurationMs,
+        repairDurationMs,
+        repairAgentDurationMs,
+        preGradeDurationMs,
         timedOut: agentResult.timedOut,
         exitCode: agentResult.code,
         sessionId: parsed.sessionId,
         tokens,
         cost,
+        repairRoundsUsed,
+        repairExhausted,
+        repairSkippedReason,
+        repairRounds,
+        preGradePassed,
+        preGradeChecks: summarizeChecks(preGradeChecks),
         testsModified: testDiagnostics.modified,
         modifiedTestFiles: testDiagnostics.files,
         passed,
@@ -970,7 +1473,7 @@ async function main() {
       });
 
       console.log(
-        `[eval] ${runId} ${passed ? 'PASSED' : 'FAILED'} in ${(durationMs / 1000).toFixed(1)}s, tokens ${formatNumber(tokens?.total)}`,
+        `[eval] ${runId} ${passed ? 'PASSED' : 'FAILED'} in ${(durationMs / 1000).toFixed(1)}s, tokens ${formatNumber(tokens?.total)}, repair rounds ${repairRoundsUsed}`,
       );
     }
   }

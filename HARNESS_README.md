@@ -31,10 +31,15 @@ Pong/
 │
 ├── src/
 ├── e2e/
+├── evals/
+│   ├── tasks.json
+│   ├── tasks/
+│   └── run-evals.mjs
 ├── AGENTS.md
 ├── PROJECT_SPEC.md
 ├── MODEL_SELECTION.md
 ├── HARNESS_README.md
+├── M3_EVALUATION.md
 ├── harness.config.json
 ├── opencode.json
 └── package.json
@@ -343,3 +348,32 @@ OPENCODE_CONFIG_CONTENT='{"agent":{"build":{"maxSteps":3}}}' \
 **Observed result:** the run output explicitly stated that the maximum step budget was reached and that tools were disabled, and the final stop reason was `stop`. No files were modified by the demonstration. The committed `maxSteps: 30` was retained.
 
 **Evidence status:** the stop criterion has been demonstrated live with a temporary limit. See `M2_EVIDENCE.md` §3.
+
+## 14. Milestone 3: Evaluation Set (M3)
+
+The M3 evaluation set and runner measure the harness on eight Pong/Supabase tasks.
+
+### 14.1 Evaluation set
+
+`evals/tasks.json` defines **8 tasks** (3 Small, 3 Medium, 2 Large). Each task provides a prompt, a hidden acceptance test, a target test path, a step budget, a timeout, and `verifyCommands`. A run passes only when every verify command exits 0. See `M3_EVALUATION.md` §1 for the task table and anti-gaming controls.
+
+### 14.2 Headless runner
+
+```bash
+npm run eval -- --variant baseline-clean --runs 2
+npm run eval -- --variant repair-loop --runs 2
+npm run eval -- --variant smoke --runs 1 --task s1-rally-speed-ramp --allow-dirty
+npm run eval -- --check-permissions
+```
+
+`evals/run-evals.mjs` runs OpenCode 1.18.31 headlessly with a sealed `OPENCODE_CONFIG_CONTENT` override. It preserves all `deny` rules, denies `evals/**` and Git content commands (`git show`, `git cat-file`, `git log -p`, `git grep`), moves hidden tests to `/tmp` during agent runs, and restores them before grading. It extracts tokens/cost from `step_finish` JSONL events with an `opencode export` fallback, measures wall-clock runtime, and computes pass@1 per task and overall.
+
+### 14.3 Bounded verification–repair loop
+
+After the initial agent run, the runner restores tracked tests and runs `npm run typecheck`, `npm run lint`, and `npm test` **without** the hidden test. If a check fails, it resumes the same session with a **6-step** budget and the same sealed permissions, feeding the exact failure output. Tests are restored after each round; at most **2 repair rounds** are allowed. Repair tokens, cost, and runtime are added to the run totals, and `repairRoundsUsed` is recorded in `runs.json` and `summary.md`. The hidden test is copied only after the loop.
+
+### 14.4 Results
+
+The contaminated initial benchmark (`baseline`, 10/16) was sealed after hidden tests were found readable via `git show HEAD:evals/...` in 6/16 runs. The valid clean baseline is **8/16 = 50.0%**. The bounded repair loop improves this to **14/16 = 87.5%** (+6 passes, +37.5 pp) at **+48.7% tokens**, **+33.6% cost**, and **+48.5% runtime**, using 12 repair rounds across 7 runs. Hidden-test content access in the final run was **0/16**.
+
+Full data, tables, deltas, limitations, and the AI-tool disclosure are in **[`M3_EVALUATION.md`](M3_EVALUATION.md)**. Raw results are written to `evals/results/<variant>/` and are git-ignored.
