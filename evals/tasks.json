@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "project": "TEST_HARNESS_PING_PONG",
+  "baseRef": "HEAD",
+  "tasks": [
+    {
+      "id": "s1-rally-speed-ramp",
+      "title": "Increase the paddle rally speed ramp to 8%",
+      "size": "S",
+      "baseRef": "HEAD",
+      "maxSteps": 15,
+      "timeoutSeconds": 300,
+      "promptPath": "evals/tasks/s1-rally-speed-ramp/prompt.md",
+      "hiddenTestPath": "evals/tasks/s1-rally-speed-ramp/hidden.test.ts",
+      "targetTestPath": "src/game/rally-ramp.eval.test.ts",
+      "verifyCommands": [
+        "npm run typecheck",
+        "npm run lint",
+        "npm test",
+        "verify-pong-game"
+      ]
+    },
+    {
+      "id": "s2-head-to-head",
+      "title": "Add a head-to-head statistics helper",
+      "size": "S",
+      "baseRef": "HEAD",
+      "maxSteps": 15,
+      "timeoutSeconds": 300,
+      "promptPath": "evals/tasks/s2-head-to-head/prompt.md",
+      "hiddenTestPath": "evals/tasks/s2-head-to-head/hidden.test.ts",
+      "targetTestPath": "src/lib/head-to-head.eval.test.ts",
+      "verifyCommands": ["npm run typecheck", "npm run lint", "npm test"]
+    },
+    {
+      "id": "s3-win-streak-tier",
+      "title": "Add win-streak tiers",
+      "size": "S",
+      "baseRef": "HEAD",
+      "maxSteps": 15,
+      "timeoutSeconds": 300,
+      "promptPath": "evals/tasks/s3-win-streak-tier/prompt.md",
+      "hiddenTestPath": "evals/tasks/s3-win-streak-tier/hidden.test.ts",
+      "targetTestPath": "src/lib/win-streak-tier.eval.test.ts",
+      "verifyCommands": ["npm run typecheck", "npm run lint", "npm test"]
+    },
+    {
+      "id": "m1-profile-mode-filter",
+      "title": "Filter the match history by mode on the profile page",
+      "size": "M",
+      "baseRef": "HEAD",
+      "maxSteps": 25,
+      "timeoutSeconds": 600,
+      "promptPath": "evals/tasks/m1-profile-mode-filter/prompt.md",
+      "hiddenTestPath": "evals/tasks/m1-profile-mode-filter/hidden.test.tsx",
+      "targetTestPath": "src/pages/profile-mode-filter.eval.test.tsx",
+      "verifyCommands": ["npm run typecheck", "npm run lint", "npm test"]
+    },
+    {
+      "id": "m2-leaderboard-tiebreak",
+      "title": "Tighten leaderboard tie-breaking",
+      "size": "M",
+      "baseRef": "HEAD",
+      "maxSteps": 25,
+      "timeoutSeconds": 600,
+      "promptPath": "evals/tasks/m2-leaderboard-tiebreak/prompt.md",
+      "hiddenTestPath": "evals/tasks/m2-leaderboard-tiebreak/hidden.test.ts",
+      "targetTestPath": "src/lib/leaderboard-tiebreak.eval.test.ts",
+      "verifyCommands": ["npm run typecheck", "npm run lint", "npm test"]
+    },
+    {
+      "id": "m3-difficulty-history",
+      "title": "Persist and show opponent difficulty in match history",
+      "size": "M",
+      "baseRef": "HEAD",
+      "maxSteps": 25,
+      "timeoutSeconds": 600,
+      "promptPath": "evals/tasks/m3-difficulty-history/prompt.md",
+      "hiddenTestPath": "evals/tasks/m3-difficulty-history/hidden.test.tsx",
+      "targetTestPath": "src/pages/difficulty-history.eval.test.tsx",
+      "verifyCommands": [
+        "npm run typecheck",
+        "npm run lint",
+        "npm test",
+        "verify-supabase-backend"
+      ]
+    },
+    {
+      "id": "l1-best-of-3-series",
+      "title": "Add best-of-three series tracking",
+      "size": "L",
+      "baseRef": "HEAD",
+      "maxSteps": 35,
+      "timeoutSeconds": 900,
+      "promptPath": "evals/tasks/l1-best-of-3-series/prompt.md",
+      "hiddenTestPath": "evals/tasks/l1-best-of-3-series/hidden.test.tsx",
+      "targetTestPath": "src/pages/best-of-three.eval.test.tsx",
+      "verifyCommands": [
+        "npm run typecheck",
+        "npm run lint",
+        "npm test",
+        "verify-pong-game",
+        "verify-supabase-backend"
+      ]
+    },
+    {
+      "id": "l2-match-notes-tags",
+      "title": "Add match notes and tags",
+      "size": "L",
+      "baseRef": "HEAD",
+      "maxSteps": 35,
+      "timeoutSeconds": 900,
+      "promptPath": "evals/tasks/l2-match-notes-tags/prompt.md",
+      "hiddenTestPath": "evals/tasks/l2-match-notes-tags/hidden.test.tsx",
+      "targetTestPath": "src/pages/match-notes-tags.eval.test.tsx",
+      "verifyCommands": [
+        "npm run typecheck",
+        "npm run lint",
+        "npm test",
+        "verify-supabase-backend"
+      ]
+    }
+  ]
+}

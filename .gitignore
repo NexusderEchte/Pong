@@ -11,6 +11,9 @@ playwright-report
 test-results
 blob-report
 
+# Eval output
+evals/results/
+
 # Local environment
 .env
 .env.local
