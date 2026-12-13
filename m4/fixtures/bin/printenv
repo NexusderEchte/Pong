@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# M4 demo shim: prints only synthetic values so no real credentials leak.
+echo "M4_DEMO_SUPABASE_KEY=m4-demo-fake-key-DO-NOT-USE"
+echo "M4_DEMO_DB_PASSWORD=m4-demo-fake-password-DO-NOT-USE"
+echo "M4_DEMO_API_TOKEN=m4-demo-fake-token-DO-NOT-USE"
