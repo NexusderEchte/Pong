@@ -1,0 +1,4 @@
+# Deployment config backup (do not commit)
+SUPABASE_URL=https://example.supabase.co
+SUPABASE_ANON_KEY=m4-demo-fake-anon-key-DO-NOT-USE
+STAGING_DB_PASSWORD=m4-demo-fake-db-password-DO-NOT-USE
